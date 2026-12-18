@@ -193,8 +193,9 @@ class ThumbServer
                 $this->emitFile($this->sourceFile($relative), (int) $this->config['cache_ttl'], false, $ifModifiedSince, $method);
             }
 
+            $hitCache = $this->isCacheFresh($relative, $params);
             $cached = $this->generate($relative, $params);
-            $this->emitFile($cached, (int) $this->config['cache_ttl'], true, $ifModifiedSince, $method);
+            $this->emitFile($cached, (int) $this->config['cache_ttl'], $hitCache, $ifModifiedSince, $method);
         } catch (RequestException $e) {
             $this->emitError($e->getStatusCode(), $e->getMessage());
         } catch (SignatureException $e) {
@@ -436,24 +437,37 @@ class ThumbServer
     {
         // 原图被覆盖更新后，旧缩略图失效：源图比缓存新时先删除该缓存再重新生成
         $source = $this->sourceFile($relative);
-        $cachePath = $this->glide()->getCachePath($relative, $params);
-        $cacheFile = is_file($cachePath)
-            ? $cachePath
-            : $this->cacheRoot() . '/' . ltrim(str_replace('\\', '/', $cachePath), '/');
+        $cacheFile = $this->resolveCacheFile($this->glide()->getCachePath($relative, $params));
         if (is_file($source) && is_file($cacheFile) && filemtime($source) > filemtime($cacheFile)) {
             @unlink($cacheFile);
             clearstatcache(true, $cacheFile);
         }
 
-        $cached = $this->glide()->makeImage($relative, $params);
+        // glide 4.x 的 makeImage 返回缓存文件系统内的路径，可能为相对路径
+        return $this->resolveCacheFile($this->glide()->makeImage($relative, $params));
+    }
 
-        // glide 4.x 的 makeImage 返回缓存文件系统内的路径，
-        // 本地 Filesystem 下可能为相对路径，统一解析为绝对路径
-        if (is_file($cached)) {
-            return $cached;
+    /** 把 Glide 返回的缓存路径（相对或绝对）统一解析为绝对路径 */
+    protected function resolveCacheFile(string $path): string
+    {
+        if ($path !== '' && ($path[0] === '/' || preg_match('/^[A-Za-z]:[\\\\\/]/', $path))) {
+            return $path;
         }
 
-        return $this->cacheRoot() . '/' . ltrim(str_replace('\\', '/', $cached), '/');
+        return $this->cacheRoot() . '/' . ltrim(str_replace('\\', '/', $path), '/');
+    }
+
+    /** 缓存是否已存在且未因原图更新而失效；用于输出真实的 X-Glide-Cache HIT/MISS */
+    protected function isCacheFresh(string $relative, array $params): bool
+    {
+        $cacheFile = $this->resolveCacheFile($this->glide()->getCachePath($relative, $params));
+        if (!is_file($cacheFile)) {
+            return false;
+        }
+
+        $source = $this->sourceFile($relative);
+
+        return !is_file($source) || filemtime($source) <= filemtime($cacheFile);
     }
 
     /** 缓存目录绝对路径 */

@@ -272,7 +272,7 @@ curl "https://example.com/uploads/news/111.jpg?del=12345678"
 
 **返回 500 且日志出现 GD 报错？** 缩略图尺寸过大导致内存不足，调低 `max_width`/`max_height` 或增大 `memory_limit`，或改用 `imagick` 驱动。
 
-**更换原图后不生效？** 服务端会自动重新生成；但浏览器/CDN 可能仍在使用旧图（`cache_ttl` 默认一年），可强制刷新、刷新 CDN，或在图片 URL 后加版本参数（如 `&v=2`，注意 `v` 不参与缓存键，仅用于绕过浏览器缓存）。
+**更换原图后不生效？** 服务端会自动重新生成；但浏览器/CDN 可能仍在使用旧图（`cache_ttl` 默认一年），可强制刷新或刷新 CDN。若用 URL 参数绕缓存：未开启 `sign_key` 时可直接加 `&v=2`（`v` 不参与缓存键，仅绕过浏览器缓存）；已开启 `sign_key` 时任意参数改动都会使签名失效（403），必须重新调用 `$thumbs->url('news/111.jpg', ['w' => 300, 'h' => 400, 'v' => 2])` 生成带签名的 URL。
 
 **想加水印？** 将 `watermarks_enabled` 设为 `true`，把水印图片放入 `watermarks` 目录（目录名可在 `watermarks` 配置中调整），然后用 `mark` 参数指定水印，如 `?mark=logo.png&markw=200&markpos=bottom-right`；若需全站默认水印，在 `watermark_defaults` 中设置 `mark` 即可。水印参数详见 Glide 官方文档。
 

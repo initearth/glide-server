@@ -21,6 +21,16 @@ class TestableThumbServer extends ThumbServer
     {
         return $this->parseRequest($uri);
     }
+
+    public function cacheFile(string $relative, array $params): string
+    {
+        return $this->resolveCacheFile($this->glide()->getCachePath($relative, $params));
+    }
+
+    public function cacheIsFresh(string $relative, array $params): bool
+    {
+        return $this->isCacheFresh($relative, $params);
+    }
 }
 
 final class ThumbServerTest extends TestCase
@@ -179,6 +189,31 @@ final class ThumbServerTest extends TestCase
 
     /* ---------------- 原图更新检测 ---------------- */
 
+    public function testCacheHitDetection(): void
+    {
+        $server = $this->server();
+        $params = ['w' => 300];
+        $cacheFile = $server->cacheFile('news/a.jpg', $params);
+        $source = $server->sourceFile('news/a.jpg');
+
+        // 缓存不存在 → MISS
+        $this->assertFalse($server->cacheIsFresh('news/a.jpg', $params));
+
+        // 缓存存在且比源图新 → HIT
+        mkdir(dirname($cacheFile), 0777, true);
+        file_put_contents($cacheFile, 'cached');
+        $cacheMtime = time() - 100;
+        touch($source, $cacheMtime - 100);
+        touch($cacheFile, $cacheMtime);
+        clearstatcache();
+        $this->assertTrue($server->cacheIsFresh('news/a.jpg', $params));
+
+        // 源图更新后缓存失效 → MISS
+        touch($source, time());
+        clearstatcache();
+        $this->assertFalse($server->cacheIsFresh('news/a.jpg', $params));
+    }
+
     public function testCacheRegeneratedWhenSourceIsNewer(): void
     {
         if (!extension_loaded('gd')) {
@@ -194,12 +229,14 @@ final class ThumbServerTest extends TestCase
         $cached = $server->makeImage('news/real.jpg', ['w' => 50]);
         $this->assertFileExists($cached);
 
-        // 缓存命中：时间戳不变
-        touch($cached, time() - 100);
+        // 缓存命中：源图比缓存旧时时间戳不变
+        $cacheMtime = time() - 100;
+        touch($source, $cacheMtime - 100);
+        touch($cached, $cacheMtime);
         clearstatcache();
         $server->makeImage('news/real.jpg', ['w' => 50]);
         clearstatcache();
-        $this->assertSame(time() - 100, filemtime($cached), 'should hit cache when source unchanged');
+        $this->assertSame($cacheMtime, filemtime($cached), 'should hit cache when source is older than cache');
 
         // 原图比缓存新：应重新生成
         touch($source, time());
