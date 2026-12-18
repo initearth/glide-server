@@ -2,11 +2,14 @@
 
 declare(strict_types=1);
 
-namespace Youvision\GlideServer;
+namespace Initearth\GlideServer;
 
 use League\Glide\Filesystem\FileNotFoundException;
 use League\Glide\Server;
 use League\Glide\ServerFactory;
+use League\Glide\Signatures\SignatureException;
+use League\Glide\Signatures\SignatureFactory;
+use League\Glide\Urls\UrlBuilderFactory;
 
 /**
  * 基于 league/glide 的 URL 缩略图按需生成服务。
@@ -78,7 +81,16 @@ class ThumbServer
         'cache_purge_param' => 'del',
         // 缓存清除触发值：仅当 del 参数值与该值一致时才删除缓存
         'cache_purge_value' => '12345678',
+        // URL 签名密钥：非空时，带变换参数的请求必须携带有效签名（参数 s），否则返回 403；
+        // 不带参数的原图请求不受影响。留空禁用签名校验
+        'sign_key' => '',
     ];
+
+    /** 签名参数名（Glide 固定使用 s） */
+    protected const SIGN_PARAM = 's';
+
+    /** 内置的示例口令：配置仍为该值时视为未设置，禁用 URL 缓存清除 */
+    protected const INSECURE_PURGE_VALUE = '12345678';
 
     protected array $config;
     protected ?Server $glide = null;
@@ -139,9 +151,11 @@ class ThumbServer
             // 缓存清除请求：del 参数值与 cache_purge_value 一致时，删除该图全部缓存
             $purgeParam = trim((string) $this->config['cache_purge_param']);
             $purgeValue = (string) $this->config['cache_purge_value'];
+            // 口令仍为示例默认值时视为未配置，拒绝执行删除，防止被直接猜中
             if (
                 $purgeParam !== ''
                 && $purgeValue !== ''
+                && $purgeValue !== self::INSECURE_PURGE_VALUE
                 && isset($rawQuery[$purgeParam])
                 && is_string($rawQuery[$purgeParam])
                 && hash_equals($purgeValue, $rawQuery[$purgeParam])
@@ -155,6 +169,23 @@ class ThumbServer
                 unset($rawQuery[$purgeParam]);
             }
 
+            // 参数值只允许标量：?q[]=1 之类的数组参数会在 Glide 内部触发 TypeError（500）
+            foreach ($rawQuery as $key => $value) {
+                if (!is_scalar($value)) {
+                    throw new RequestException(400, 'Invalid ' . $key . ' parameter');
+                }
+            }
+
+            // URL 签名校验：有变换参数时必须携带有效签名，防止任意参数组合刷爆缓存
+            $signKey = (string) $this->config['sign_key'];
+            $hasTransform = array_diff_key($rawQuery, [self::SIGN_PARAM => true]) !== [];
+            if ($signKey !== '' && $hasTransform) {
+                SignatureFactory::create($signKey)->validateRequest(
+                    '/' . trim((string) $this->config['source_dir'], '/') . '/' . $relative,
+                    $rawQuery
+                );
+            }
+
             $params = $this->sanitizeParams($rawQuery);
 
             if ($params === []) {
@@ -166,6 +197,8 @@ class ThumbServer
             $this->emitFile($cached, (int) $this->config['cache_ttl'], true, $ifModifiedSince, $method);
         } catch (RequestException $e) {
             $this->emitError($e->getStatusCode(), $e->getMessage());
+        } catch (SignatureException $e) {
+            $this->emitError(403, 'Invalid signature');
         } catch (FileNotFoundException $e) {
             $this->emitError(404, 'Image Not Found');
         } catch (\League\Flysystem\UnableToReadFile $e) {
@@ -187,6 +220,7 @@ class ThumbServer
      */
     protected function parseRequest(?string $uri): array
     {
+        $fromGlobals = $uri === null;
         $uri ??= $_SERVER['REQUEST_URI'] ?? '/';
         $path = rawurldecode((string) parse_url($uri, PHP_URL_PATH));
         $prefix = '/' . trim((string) $this->config['source_dir'], '/');
@@ -212,7 +246,7 @@ class ThumbServer
 
         // 传入自定义 URI 时从该 URI 解析查询串；入口脚本调用时沿用 $_GET
         $query = [];
-        if ($uri === null) {
+        if ($fromGlobals) {
             $query = $_GET;
         } else {
             $queryString = parse_url($uri, PHP_URL_QUERY);
@@ -232,6 +266,26 @@ class ThumbServer
     {
         // 未知参数不得参与缓存键，否则任意查询串都能生成一个新的缓存文件
         $query = array_intersect_key($query, array_flip(self::ALLOWED_PARAMS));
+
+        // 水印关闭时 mark* 参数无效，移除以免参与缓存键、被用于刷缓存
+        if (empty($this->config['watermarks_enabled'])) {
+            $query = array_filter(
+                $query,
+                static fn ($key): bool => !str_starts_with((string) $key, 'mark'),
+                ARRAY_FILTER_USE_KEY
+            );
+        }
+
+        // 无任何有效变换参数：返回原图（固定尺寸模式下同样适用，不要求 p）
+        if ($query === []) {
+            return [];
+        }
+
+        foreach ($query as $key => $value) {
+            if (!is_scalar($value)) {
+                throw new RequestException(400, 'Invalid ' . $key . ' parameter');
+            }
+        }
 
         $presets = (array) $this->config['preset_sizes'];
 
@@ -348,6 +402,25 @@ class ThumbServer
      * ================================================================ */
 
     /**
+     * 生成图片 URL；配置了 sign_key 时自动附带签名参数 s。
+     * 模板中使用：<img src="<?= $server->url('news/111.jpg', ['w' => 300, 'h' => 400, 'fit' => 'cover']) ?>">
+     *
+     * @param string $relative 相对 source_dir 的路径，如 news/111.jpg
+     */
+    public function url(string $relative, array $params = []): string
+    {
+        $base = '/' . trim((string) $this->config['source_dir'], '/') . '/';
+        $relative = ltrim(str_replace('\\', '/', $relative), '/');
+        $signKey = (string) $this->config['sign_key'];
+
+        if ($params === [] || $signKey === '') {
+            return $base . $relative . ($params === [] ? '' : '?' . http_build_query($params));
+        }
+
+        return UrlBuilderFactory::create($base, $signKey)->getUrl($relative, $params);
+    }
+
+    /**
      * 生成（或命中）缩略图，返回缓存文件绝对路径。
      * 入参会先经过参数清洗（fit 别名 / 尺寸上限 / 预设尺寸校验）。
      *
@@ -361,6 +434,17 @@ class ThumbServer
     /** 内部生成流程：跳过参数清洗，避免 serve() 已清洗的参数被重复处理 */
     protected function generate(string $relative, array $params): string
     {
+        // 原图被覆盖更新后，旧缩略图失效：源图比缓存新时先删除该缓存再重新生成
+        $source = $this->sourceFile($relative);
+        $cachePath = $this->glide()->getCachePath($relative, $params);
+        $cacheFile = is_file($cachePath)
+            ? $cachePath
+            : $this->cacheRoot() . '/' . ltrim(str_replace('\\', '/', $cachePath), '/');
+        if (is_file($source) && is_file($cacheFile) && filemtime($source) > filemtime($cacheFile)) {
+            @unlink($cacheFile);
+            clearstatcache(true, $cacheFile);
+        }
+
         $cached = $this->glide()->makeImage($relative, $params);
 
         // glide 4.x 的 makeImage 返回缓存文件系统内的路径，

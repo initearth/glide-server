@@ -7,7 +7,10 @@
     RewriteRule ^uploads/.+\.(jpg|jpeg|png|gif|webp)$ thumb.php [QSA,L]
 
     # 禁止访问系统内部目录
-    RewriteRule ^(vendor|src|config|bin)/ - [F,L]
+    RewriteRule ^(vendor|src|config|tests)/ - [F,L]
+
+    # 禁止访问根目录下的系统文件（thumb.php 仅允许经上面的重写规则内部调用）
+    RewriteRule ^(composer\.(json|lock)|README\.md|nginx\.example\.conf|router\.php|phpunit\.xml(\.dist)?)$ - [F,L,NC]
 </IfModule>
 
 # 禁止外部直接访问缩略图缓存目录

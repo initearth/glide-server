@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Youvision\GlideServer;
+namespace Initearth\GlideServer;
 
 class RequestException extends \RuntimeException
 {

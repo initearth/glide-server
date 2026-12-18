@@ -1,4 +1,4 @@
-# youvision/glide-server — 缩略图自动生成系统
+# initearth/glide-server — 缩略图自动生成系统
 
 基于 [league/glide](https://glide.thephpleague.com/) 构建的 URL 缩略图按需生成系统。一次部署，永久生效：上传原图后**无需生成任何缩略图**，前端直接通过 URL 参数实时裁剪缩放，首次访问自动生成并永久缓存。
 
@@ -11,7 +11,7 @@
 - **零预生成** — 图片处理参数全部通过 URL 传递，前端随便组合尺寸
 - **自动缓存** — 首次生成落盘，之后命中缓存直接返回（响应头 `X-Glide-Cache: HIT/MISS` 可观测）
 - **浏览器友好** — `Cache-Control` + `Last-Modified` 304 协商缓存
-- **安全内建** — 扩展名白名单、目录穿越校验、尺寸上限、固定尺寸模式
+- **安全内建** — 扩展名白名单、目录穿越校验、尺寸上限、固定尺寸模式、URL 签名
 - **三驱动** — GD（默认）、Imagick 或 libvips
 - **极简部署** — `composer create-project` 安装，上传网站根目录 + 一段 nginx 配置即用
 - **可编程** — 核心类可复用：批量预热、URL 缓存清除等
@@ -41,11 +41,11 @@
 
 ```bash
 # 已发布到 Packagist：
-composer create-project youvision/glide-server my-site
+composer create-project initearth/glide-server my-site
 
 # 未发布前，通过 VCS 仓库安装：
-composer create-project youvision/glide-server my-site \
-  --repository='{"type":"vcs","url":"https://github.com/youvision/glide-server.git"}'
+composer create-project initearth/glide-server my-site \
+  --repository='{"type":"vcs","url":"https://github.com/initearth/glide-server.git"}'
 ```
 
 ## 部署
@@ -58,7 +58,7 @@ composer create-project youvision/glide-server my-site \
    |---|---|
    | `root` | 网站根目录 |
    | `server_name` | 域名 |
-   | `fastcgi_pass` | php-fpm 地址，如 `unix:/run/php/php8.2-fpm.sock` |
+   | `fastcgi_pass` | php-fpm 地址，如 `unix:/run/php/php8.3-fpm.sock` |
 
    然后重载配置：
 
@@ -115,6 +115,7 @@ nginx 将 `/uploads/` 下所有图片请求交给 `thumb.php`：
 | `cache_purge_param` | `del` | 缓存清除参数名；留空禁用 |
 | `cache_purge_value` | `12345678` | 缓存清除触发值（口令），仅当参数值与此值完全一致时才删除 |
 | `cache_ttl` | 31536000 | 浏览器端缓存有效期（秒） |
+| `sign_key` | `''` | URL 签名密钥；非空时带变换参数的请求必须携带有效签名 `s`，否则 403；留空禁用 |
 
 ## URL 参数
 
@@ -130,6 +131,7 @@ nginx 将 `/uploads/` 下所有图片请求交给 `thumb.php`：
 | `blur` / `sharp` | 模糊 / 锐化 0-100 | `blur=5` |
 | `fm` | 输出格式 jpg/pjpg/png/gif/webp/avif | `fm=webp` |
 | `del` | 删除该图全部缓存（值须等于 `cache_purge_value`，见下文） | `del=12345678` |
+| `s` | URL 签名（开启 `sign_key` 后必填，由 `url()` 自动生成） | `s=8f3a...` |
 
 完整参数列表：https://glide.thephpleague.com/
 
@@ -166,6 +168,46 @@ WebP 输出               /uploads/a.jpg?w=300&fm=webp
 
 开关关闭（默认）时，预设仍可作为 Glide `p` 参数使用，同时任意尺寸请求不受限。
 
+### URL 签名（sign_key）
+
+开启后，只有服务端生成的 URL 才能触发缩略图生成，攻击者无法随意组合 `w`/`h`/`q` 等参数刷爆缓存和 CPU。原图请求（不带参数）不受影响。
+
+1. 生成随机密钥并写入 `config/config.php`：
+
+   ```bash
+   php -r "echo bin2hex(random_bytes(32));"
+   ```
+
+   ```php
+   'sign_key' => '粘贴上面生成的密钥',
+   ```
+
+2. 页面中用 `url()` 生成图片地址（自动附带签名 `s`）：
+
+   ```php
+   use Initearth\GlideServer\ThumbServer;
+
+   $thumbs = ThumbServer::create(require '/var/www/site/config/config.php');
+   ```
+
+   ```html
+   <img src="<?= htmlspecialchars($thumbs->url('news/111.jpg', ['w' => 300, 'h' => 400, 'fit' => 'cover'])) ?>">
+   <!-- 输出：/uploads/news/111.jpg?w=300&h=400&fit=cover&s=8f3a... -->
+   ```
+
+   `sign_key` 为空时 `url()` 输出不带签名的普通 URL，模板可提前改造、无缝切换。
+
+3. 签名错误或缺失时返回 `403 Invalid signature`。
+
+注意事项：
+
+- **开启前先改完模板**：手写的 `?w=300` 之类链接开启后会全部 403
+- 参数顺序无关（校验前会排序），但任一参数值改动都会使签名失效
+- `del` 缓存清除参数不参与签名，仍由 `cache_purge_value` 口令控制
+- 在其他语言/系统中自行生成签名时，签名路径须与请求路径完全一致（含 `/uploads/` 前缀），算法见 Glide 官方文档 *Security* 一节
+- 更换密钥会使所有已发出的缩略图 URL 失效
+- 可与 `preset_sizes_only` 同时开启：签名防止伪造参数，预设进一步限定尺寸种类
+
 ## 安全机制
 
 - **扩展名白名单** — 只处理白名单内的图片类型，勿放开到非图片类型
@@ -173,19 +215,23 @@ WebP 输出               /uploads/a.jpg?w=300&fm=webp
 - **尺寸上限** — `max_width` / `max_height` 强制截断，`max_dpr` 限制倍屏放大，`max_image_size` 限制源图像素总量，防止 `w=99999&dpr=99` 之类的恶意参数
 - **参数白名单** — 仅 Glide 支持的变换参数参与缓存键，未知参数（包括错误的 `del` 口令）被忽略，防止缓存文件膨胀
 - **固定尺寸模式** — `preset_sizes_only` 开启后仅允许预设尺寸，杜绝任意参数
-- **目录隔离** — nginx / Apache 示例已禁止外部访问 `cache/`、`vendor/`、`src/`、`config/`、隐藏文件
+- **URL 签名** — 配置 `sign_key` 后仅服务端签发的参数组合可生成缩略图，防止刷缓存 / DoS
+- **目录隔离** — nginx / Apache 示例已禁止外部访问 `cache/`、`vendor/`、`src/`、`config/`、隐藏文件，以及根目录的 `composer.json/lock`、`README.md`、`nginx.example.conf`、`router.php`（nginx 还禁止直接访问 `thumb.php`）
 
 ## 编程式调用
 
-核心逻辑位于 `Youvision\GlideServer\ThumbServer`，可在自己的业务代码中复用：
+核心逻辑位于 `Initearth\GlideServer\ThumbServer`，可在自己的业务代码中复用：
 
 ```php
-use Youvision\GlideServer\ThumbServer;
+use Initearth\GlideServer\ThumbServer;
 
 $thumbs = ThumbServer::create(require '/var/www/site/config/config.php');
 
 // 生成/命中缩略图，返回缓存文件绝对路径（可用于预热脚本、消息队列）
 $cached = $thumbs->makeImage('news/111.jpg', ['w' => 300, 'h' => 400, 'fit' => 'cover']);
+
+// 生成（签名）图片 URL，用于模板输出
+$url = $thumbs->url('news/111.jpg', ['w' => 300, 'h' => 400, 'fit' => 'cover']);
 ```
 
 预热全部文章封面示例：
@@ -207,12 +253,12 @@ curl "https://example.com/uploads/news/111.jpg?del=12345678"
 
 清除后下次正常访问将重新生成缩略图。原图更新后可先清缓存，或用编程式 `$thumbs->glide()->deleteCache('news/111.jpg')`。
 
-> 建议将 `cache_purge_value` 设置为随机长字符串（如 `'x7f9k2mq'`）作为删除口令，避免被恶意猜中后反复清缓存。也可将其设为空字符串配合 `cache_purge_param => ''` 完全禁用 URL 清除入口。
+> **必须**将 `cache_purge_value` 改为随机长字符串（如 `php -r "echo bin2hex(random_bytes(16));"` 生成）作为删除口令；保持示例值 `12345678` 时 URL 清除功能不会生效。也可将 `cache_purge_param` 设为空字符串完全禁用 URL 清除入口。
 
 ## 缓存说明
 
 - 缓存键由「源图路径 + 全部变换参数」共同决定，参数不同缓存互不干扰
-- 修改原图后需清除对应缓存（删除 `cache/glide/` 下对应文件，或整体清空），也可编程式清除：
+- 同名覆盖原图后，下次请求会检测到原图比缓存新，自动重新生成该尺寸缩略图，无需手动清缓存；如需立即清掉全部尺寸，也可编程式清除：
 
   ```php
   $thumbs->glide()->deleteCache('news/111.jpg'); // 需保持默认 group_cache_in_folders
@@ -226,7 +272,7 @@ curl "https://example.com/uploads/news/111.jpg?del=12345678"
 
 **返回 500 且日志出现 GD 报错？** 缩略图尺寸过大导致内存不足，调低 `max_width`/`max_height` 或增大 `memory_limit`，或改用 `imagick` 驱动。
 
-**更换原图后不生效？** 清除 `cache/glide/` 下对应缓存文件（URL 加 `del` 参数，或编程式 `deleteCache()`）。
+**更换原图后不生效？** 服务端会自动重新生成；但浏览器/CDN 可能仍在使用旧图（`cache_ttl` 默认一年），可强制刷新、刷新 CDN，或在图片 URL 后加版本参数（如 `&v=2`，注意 `v` 不参与缓存键，仅用于绕过浏览器缓存）。
 
 **想加水印？** 将 `watermarks_enabled` 设为 `true`，把水印图片放入 `watermarks` 目录（目录名可在 `watermarks` 配置中调整），然后用 `mark` 参数指定水印，如 `?mark=logo.png&markw=200&markpos=bottom-right`；若需全站默认水印，在 `watermark_defaults` 中设置 `mark` 即可。水印参数详见 Glide 官方文档。
 

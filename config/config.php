@@ -72,5 +72,13 @@ return [
     'cache_purge_param' => 'del',
 
     // 缓存清除触发值：仅当 del 参数值与该值完全一致时才执行删除
+    // 注意：保持示例值 12345678 时 URL 清除功能不会生效，必须改为随机长字符串
     'cache_purge_value' => '12345678',
+
+    // ===== URL 签名 =====
+    // 非空时，带变换参数的请求必须携带有效签名 s，否则返回 403（原图请求不受影响）
+    // 用于防止任意参数组合刷爆缓存/CPU；请设置为随机长字符串，例如：
+    //   php -r "echo bin2hex(random_bytes(32));"
+    // 生成签名 URL：ThumbServer::create($config)->url('news/111.jpg', ['w' => 300])
+    'sign_key' => '',
 ];
